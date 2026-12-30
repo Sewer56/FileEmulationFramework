@@ -1,3 +1,7 @@
+# 2.9.5
+
+- Fixed: Startup deadlock.
+
 # 2.3.0
 
 - Added support for emulating LastWriteTime of emulated files across re-opens.
