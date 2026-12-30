@@ -58,31 +58,81 @@ public static unsafe class FileAccessServer
     public static void Init(Logger logger, NativeFunctions functions, IReloadedHooks? hooks, string modDirectory)
     {
         _logger = logger;
-        _readFileHook = functions.NtReadFile.Hook(typeof(FileAccessServer), nameof(NtReadFileImpl)).Activate();
-        _setFilePointerHook = functions.SetFilePointer.Hook(typeof(FileAccessServer), nameof(SetInformationFileHook)).Activate();
-        _getFileSizeHook = functions.GetFileSize.Hook(typeof(FileAccessServer), nameof(QueryInformationFileImpl)).Activate();
+        _readFileHook = functions.NtReadFile.Hook(typeof(FileAccessServer), nameof(NtReadFileImpl));
+        _setFilePointerHook = functions.SetFilePointer.Hook(typeof(FileAccessServer), nameof(SetInformationFileHook));
+        _getFileSizeHook = functions.GetFileSize.Hook(typeof(FileAccessServer), nameof(QueryInformationFileImpl));
         _ntQueryInformationFile = _getFileSizeHook.OriginalFunction;
-        _getFileFullAttributesHook = functions.NtQueryFullAttributes.Hook(typeof(FileAccessServer), nameof(QueryFullAttributesFileImpl)).Activate();
-        _getFileAttributesHook = functions.NtQueryAttributes.Hook(typeof(FileAccessServer), nameof(QueryAttributesFileImpl)).Activate();
+        _getFileFullAttributesHook = functions.NtQueryFullAttributes.Hook(typeof(FileAccessServer), nameof(QueryFullAttributesFileImpl));
+        _getFileAttributesHook = functions.NtQueryAttributes.Hook(typeof(FileAccessServer), nameof(QueryAttributesFileImpl));
 
         // We need to cook some assembly for NtClose, because Native->Managed
         // transition can invoke thread setup code which will call CloseHandle again
         // and that will lead to infinite recursion; also unable to do Coop <=> Preemptive GC transition
 
         var listPtr = (long)_closedHandleList.Pointer;
-        if (IntPtr.Size == 4)
+        var asmPath = Path.GetFullPath(Path.Combine(modDirectory, IntPtr.Size == 4 ? "Asm/NativeIntList_X86.asm" : "Asm/NativeIntList_X64.asm"));
+        var asm = string.Format(File.ReadAllText(asmPath), listPtr);
+        _closeHandleHook = hooks!.CreateAsmHook(asm, functions.CloseHandle.Address, AsmHookBehaviour.ExecuteFirst);
+        _createFileHook = functions.NtCreateFile.Hook(typeof(FileAccessServer), nameof(NtCreateFileImpl));
+
+        // Must run before activating hooks
+        WarmUpHooks(asmPath);
+
+        _readFileHook.Activate();
+        _setFilePointerHook.Activate();
+        _getFileSizeHook.Activate();
+        _getFileFullAttributesHook.Activate();
+        _getFileAttributesHook.Activate();
+        _closeHandleHook.Activate();
+        _createFileHook.Activate();
+    }
+
+    /// <summary>
+    /// Runs all hooks once. JIT inside an active hook can deadlock.
+    /// </summary>
+    /// <param name="filePath">Full path to any existing non-DLL file.</param>
+    private static void WarmUpHooks(string filePath)
+    {
+        const FileAccess readAndSynchronize = (FileAccess)0x100001; // FILE_READ_DATA | SYNCHRONIZE
+        const uint fileOpen = 1;
+        const uint synchronousIoNonAlert = 0x20;
+
+        fixed (char* pathPtr = Strings.PrefixLocalDeviceStr + filePath)
         {
-            var asm = string.Format(File.ReadAllText(Path.Combine(modDirectory, "Asm/NativeIntList_X86.asm")), listPtr);
-            _closeHandleHook = hooks!.CreateAsmHook(asm, functions.CloseHandle.Address, AsmHookBehaviour.ExecuteFirst);
-        }
-        else
-        {
-            var asm = string.Format(File.ReadAllText(Path.Combine(modDirectory, "Asm/NativeIntList_X64.asm")), listPtr);
-            _closeHandleHook = hooks!.CreateAsmHook(asm, functions.CloseHandle.Address, AsmHookBehaviour.ExecuteFirst);
+            var name = new UNICODE_STRING(pathPtr, Strings.PrefixLocalDeviceStr.Length + filePath.Length);
+            var attributes = new OBJECT_ATTRIBUTES { ObjectName = &name };
+            var status = new IO_STATUS_BLOCK();
+            var handle = INVALID_HANDLE_VALUE;
+
+            ((delegate* unmanaged[Stdcall]<IntPtr*, FileAccess, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, long*, uint, FileShare, uint, uint, IntPtr, uint, NT_STATUS>)&NtCreateFileImpl)
+                (&handle, readAndSynchronize, &attributes, &status, null, 0, FileShare.ReadWrite | FileShare.Delete, fileOpen, synchronousIoNonAlert, IntPtr.Zero, 0);
+
+            long buffer = 0;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, IntPtr*, IO_STATUS_BLOCK*, byte*, uint, long*, IntPtr, NT_STATUS>)&NtReadFileImpl)
+                (handle, IntPtr.Zero, null, null, &status, (byte*)&buffer, sizeof(long), null, IntPtr.Zero);
+
+            long position = 0;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IO_STATUS_BLOCK*, byte*, uint, FileInformationClass, NT_STATUS>)&SetInformationFileHook)
+                (handle, &status, (byte*)&position, sizeof(long), FileInformationClass.FilePositionInformation);
+
+            var standardInfo = new FILE_STANDARD_INFORMATION();
+            ((delegate* unmanaged[Stdcall]<IntPtr, IO_STATUS_BLOCK*, byte*, uint, FileInformationClass, NT_STATUS>)&QueryInformationFileImpl)
+                (handle, &status, (byte*)&standardInfo, (uint)sizeof(FILE_STANDARD_INFORMATION), FileInformationClass.FileStandardInformation);
+
+            Native.CloseHandle(handle);
+
+            var fullInfo = new FILE_NETWORK_OPEN_INFORMATION();
+            ((delegate* unmanaged[Stdcall]<OBJECT_ATTRIBUTES*, FILE_NETWORK_OPEN_INFORMATION*, int>)&QueryFullAttributesFileImpl)(&attributes, &fullInfo);
+            PathToHandleMap.TryRemove(filePath, out _); // So next hook does a full lookup
+
+            var basicInfo = new FILE_BASIC_INFORMATION();
+            ((delegate* unmanaged[Stdcall]<OBJECT_ATTRIBUTES*, FILE_BASIC_INFORMATION*, int>)&QueryAttributesFileImpl)(&attributes, &basicInfo);
+            PathToHandleMap.TryRemove(filePath, out _);
         }
 
-        _closeHandleHook.Activate();
-        _createFileHook = functions.NtCreateFile.Hook(typeof(FileAccessServer), nameof(NtCreateFileImpl)).Activate();
+        // Used by DequeueHandles
+        HandleToInfoMap[INVALID_HANDLE_VALUE] = new(filePath, 0, null!);
+        HandleToInfoMap.Remove(INVALID_HANDLE_VALUE, out _);
     }
 
     private static void DequeueHandles()
