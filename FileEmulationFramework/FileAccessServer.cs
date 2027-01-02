@@ -58,12 +58,12 @@ public static unsafe class FileAccessServer
     public static void Init(Logger logger, NativeFunctions functions, IReloadedHooks? hooks, string modDirectory)
     {
         _logger = logger;
-        _readFileHook = functions.NtReadFile.Hook(typeof(FileAccessServer), nameof(NtReadFileImpl));
-        _setFilePointerHook = functions.SetFilePointer.Hook(typeof(FileAccessServer), nameof(SetInformationFileHook));
-        _getFileSizeHook = functions.GetFileSize.Hook(typeof(FileAccessServer), nameof(QueryInformationFileImpl));
+        _readFileHook = functions.NtReadFile.HookOutsideLoaderLock(hooks!, nameof(NtReadFileImpl));
+        _setFilePointerHook = functions.SetFilePointer.HookOutsideLoaderLock(hooks!, nameof(SetInformationFileHook));
+        _getFileSizeHook = functions.GetFileSize.HookOutsideLoaderLock(hooks!, nameof(QueryInformationFileImpl));
         _ntQueryInformationFile = _getFileSizeHook.OriginalFunction;
-        _getFileFullAttributesHook = functions.NtQueryFullAttributes.Hook(typeof(FileAccessServer), nameof(QueryFullAttributesFileImpl));
-        _getFileAttributesHook = functions.NtQueryAttributes.Hook(typeof(FileAccessServer), nameof(QueryAttributesFileImpl));
+        _getFileFullAttributesHook = functions.NtQueryFullAttributes.HookOutsideLoaderLock(hooks!, nameof(QueryFullAttributesFileImpl));
+        _getFileAttributesHook = functions.NtQueryAttributes.HookOutsideLoaderLock(hooks!, nameof(QueryAttributesFileImpl));
 
         // We need to cook some assembly for NtClose, because Native->Managed
         // transition can invoke thread setup code which will call CloseHandle again
@@ -73,7 +73,7 @@ public static unsafe class FileAccessServer
         var asmPath = Path.GetFullPath(Path.Combine(modDirectory, IntPtr.Size == 4 ? "Asm/NativeIntList_X86.asm" : "Asm/NativeIntList_X64.asm"));
         var asm = string.Format(File.ReadAllText(asmPath), listPtr);
         _closeHandleHook = hooks!.CreateAsmHook(asm, functions.CloseHandle.Address, AsmHookBehaviour.ExecuteFirst);
-        _createFileHook = functions.NtCreateFile.Hook(typeof(FileAccessServer), nameof(NtCreateFileImpl));
+        _createFileHook = functions.NtCreateFile.HookOutsideLoaderLock(hooks!, nameof(NtCreateFileImpl));
 
         // Must run before activating hooks
         WarmUpHooks(asmPath);
